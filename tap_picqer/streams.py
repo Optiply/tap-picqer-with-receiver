@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from random import uniform
-from threading import Event, Lock
+from threading import BoundedSemaphore, Event, Lock
 from time import monotonic, time
 from typing import Any, Iterable, Optional
 
@@ -33,6 +33,69 @@ def _stringify_fields(row: dict, field_names) -> dict:
         if field_name in row:
             row[field_name] = _stringify_field_value(row[field_name])
     return row
+
+
+def _make_request_worker(workers):
+    """Share the HTTP concurrency budget and 429 cooldown across request pools."""
+    slots = BoundedSemaphore(workers)
+    cooldown_lock = Lock()
+    resume_at = 0.0
+
+    def fetch_response(stream, session, prepared_request, context, stopped):
+        attempts = 0
+
+        def request():
+            nonlocal attempts, resume_at
+            with slots:
+                while not stopped.is_set():
+                    with cooldown_lock:
+                        delay = resume_at - monotonic()
+                    if delay <= 0:
+                        break
+                    stopped.wait(delay)
+                if stopped.is_set():
+                    raise CancelledError()
+
+                attempts += 1
+                response = session.send(prepared_request, timeout=(10, stream.timeout))
+                if stream._LOG_REQUEST_METRICS:
+                    stream._write_request_duration_log(
+                        endpoint=stream.path,
+                        response=response,
+                        context=context,
+                        extra_tags=(
+                            {"url": prepared_request.path_url}
+                            if stream._LOG_REQUEST_METRIC_URLS
+                            else None
+                        ),
+                    )
+                if response.status_code == 429:
+                    delay = 2**attempts + uniform(0, 1)
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            delay = float(retry_after)
+                        except ValueError:
+                            try:
+                                delay = (
+                                    parsedate_to_datetime(retry_after).timestamp()
+                                    - time()
+                                )
+                            except (TypeError, ValueError, OverflowError):
+                                pass
+                    delay = max(0, min(60, delay))
+                    with cooldown_lock:
+                        resume_at = max(resume_at, monotonic() + delay)
+                    stream.logger.warning(
+                        "Picqer rate limited; pausing requests for %.2f seconds.",
+                        delay,
+                    )
+                stream.validate_response(response)
+                return response
+
+        return stream.request_decorator(request)()
+
+    return fetch_response
 
 
 class ProductsStream(picqerStream):
@@ -112,65 +175,15 @@ class ProductsStream(picqerStream):
         th.Property("action", th.StringType),
     ).to_dict()
 
-    def request_records(self, context: Optional[dict]):
+    def request_records(self, context: Optional[dict], *, request_worker=None):
         """Prefetch API pages; parsing, child sync, and state stay on the caller."""
         workers = min(self.config.get("mt_workers", 1), 10)
-        if workers == 1:
+        if workers == 1 and request_worker is None:
             yield from super().request_records(context)
             return
 
         stopped = Event()
-        cooldown_lock = Lock()
-        resume_at = 0.0
-
-        def fetch_page(session, prepared_request):
-            attempts = 0
-
-            def request():
-                nonlocal attempts, resume_at
-                while not stopped.is_set():
-                    with cooldown_lock:
-                        delay = resume_at - monotonic()
-                    if delay <= 0:
-                        break
-                    stopped.wait(delay)
-                if stopped.is_set():
-                    raise CancelledError()
-
-                attempts += 1
-                response = session.send(prepared_request, timeout=(10, self.timeout))
-                if self._LOG_REQUEST_METRICS:
-                    self._write_request_duration_log(
-                        endpoint=self.path,
-                        response=response,
-                        context=context,
-                        extra_tags=(
-                            {"url": prepared_request.path_url}
-                            if self._LOG_REQUEST_METRIC_URLS else None
-                        ),
-                    )
-                if response.status_code == 429:
-                    delay = 2 ** attempts + uniform(0, 1)
-                    retry_after = response.headers.get("Retry-After")
-                    if retry_after:
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            try:
-                                delay = parsedate_to_datetime(retry_after).timestamp() - time()
-                            except (TypeError, ValueError, OverflowError):
-                                pass
-                    delay = max(0, min(60, delay))
-                    with cooldown_lock:
-                        resume_at = max(resume_at, monotonic() + delay)
-                    self.logger.warning(
-                        "Products rate limited; pausing page requests for %.2f seconds.",
-                        delay,
-                    )
-                self.validate_response(response)
-                return response
-
-            return self.request_decorator(request)()
+        fetch_page = request_worker or _make_request_worker(workers)
 
         with ExitStack() as stack, ThreadPoolExecutor(max_workers=workers) as pool:
             sessions = [
@@ -183,7 +196,13 @@ class ProductsStream(picqerStream):
                 nonlocal next_offset
                 prepared = self.prepare_request(context, next_offset or None)
                 pending.append(
-                    (next_offset, session, pool.submit(fetch_page, session, prepared))
+                    (
+                        next_offset,
+                        session,
+                        pool.submit(
+                            fetch_page, self, session, prepared, context, stopped
+                        ),
+                    )
                 )
                 next_offset += 100
 
@@ -419,21 +438,70 @@ class ProductsWarehouseStream(WareHouseProductsStream):
         return metadata
 
     def get_records(self, context: Optional[dict]) -> Iterable[dict]:
-        """Page active and inactive products, then read each product's settings."""
+        """Fetch settings concurrently; parse and emit rows on the caller thread."""
+        workers = min(self.config.get("mt_workers", 1), 10)
+        request_worker = _make_request_worker(workers)
+        stopped = Event()
+        pending = deque()
+        catalogue = None
         # Keep catalogue requests isolated from the normal products checkpoint.
         products = ProductsStream(tap=self._tap, name=self.name)
-        for path in ("/products", "/products?inactive=true"):
-            products.path = path
-            for product in products.request_records(None):
-                for row in super().get_records({"idproduct": product["idproduct"]}):
-                    if (
-                        row.get("idproduct") != product["idproduct"]
-                        or row.get("idwarehouse") is None
-                    ):
-                        raise ValueError(
-                            "Invalid product/warehouse identity in settings response"
-                        )
-                    yield row
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=workers) as pool:
+            sessions = [
+                stack.enter_context(requests.Session()) for _ in range(workers)
+            ]
+
+            def submit(session):
+                product = next(catalogue, None)
+                if product is None:
+                    return
+                product_context = {"idproduct": product["idproduct"]}
+                prepared = self.prepare_request(product_context, None)
+                pending.append(
+                    (
+                        product["idproduct"],
+                        session,
+                        pool.submit(
+                            request_worker,
+                            self,
+                            session,
+                            prepared,
+                            product_context,
+                            stopped,
+                        ),
+                    )
+                )
+
+            try:
+                for path in ("/products", "/products?inactive=true"):
+                    products.path = path
+                    catalogue = products.request_records(
+                        None, request_worker=request_worker
+                    )
+                    for session in sessions:
+                        submit(session)
+                    while pending:
+                        product_id, session, future = pending.popleft()
+                        response = future.result()
+                        for row in self.parse_response(response):
+                            if (
+                                row.get("idproduct") != product_id
+                                or row.get("idwarehouse") is None
+                            ):
+                                raise ValueError(
+                                    "Invalid product/warehouse identity "
+                                    "in settings response"
+                                )
+                            yield row
+                        submit(session)
+                    catalogue.close()
+                    catalogue = None
+            finally:
+                stopped.set()
+                for _, _, future in pending:
+                    future.cancel()
+                if catalogue is not None:
+                    catalogue.close()
 
 
 class StockProductsStream(picqerStream):

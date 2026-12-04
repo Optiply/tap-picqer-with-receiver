@@ -102,6 +102,8 @@ Select only `products_warehouse` in a separate job to refresh warehouse settings
 
 The schema includes `stock_level_order`, `stock_level_desired`, `stock_level_maximum`, `picking_stock_replenish_trigger`, `picking_stock_replenish_to` and `stock_location`. Product identifiers are required. No settings are written back and absence does not emit deletions.
 
+`mt_workers` controls concurrent warehouse reads (default 1, capped at 10). Product-page and warehouse requests share that total HTTP concurrency budget and the existing bounded 429 cooldown/`Retry-After` handling. Pending warehouse reads stay bounded by the worker count. Parsing, ordered record emission and state updates remain on the caller thread.
+
 Keep this stream out of `firestore_extension.tap_streams`: it is a separate full-table scan, not a receiver-backed product delta. The existing `products`, `receiver_products` and `warehouse_products` checkpoints are left alone. There is one warehouse-settings request per product, plus product-list pagination. Schedule the separate job weekly outside the tap; no scheduler or ETL mapping is changed here.
 
 See Picqer's [active/inactive product filters](https://picqer.com/en/api/products#filters) and [warehouse settings endpoint](https://picqer.com/en/api/products#warehouse).
