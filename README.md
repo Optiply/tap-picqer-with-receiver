@@ -67,6 +67,7 @@ The tap currently discovers these Picqer API streams:
 | `products_inactive` | `/products?inactive=true` | Inactive products; incremental on `updated`. |
 | `stock_history` | `/stockhistory` | Incremental on `changed_at`. |
 | `warehouse_products` | `/products/{idproduct}/warehouses` | Child stream of products. |
+| `products_warehouse` | `/products`, then `/products/{idproduct}/warehouses` | Independent, opt-in full-table warehouse settings scan, including inactive products. |
 | `stock_products` | `/products/{idproduct}/stock` | Child stream of products. |
 | `image_products` | `/products/{idproduct}/images` | Child stream of products. |
 | `location_products` | `/products/{idproduct}/locations` | Child stream of products. |
@@ -95,9 +96,21 @@ When a stream has a replication key, the tap sends Picqer date filters:
 - `updated_after` for replication key `updated`
 - `sincedate` for `created`, `created_at`, and `changed_at`
 
+### Independent warehouse settings scan
+
+Select only `products_warehouse` in a separate job to refresh warehouse settings without forcing or clearing normal product state. The stream is unselected by default and has no parent stream. Every selected run pages both active and inactive products, then reads each product's warehouse settings through the existing Picqer HTTP client. It emits only warehouse rows, keyed by `(idproduct, idwarehouse)`, preserving zero and null settings.
+
+The schema includes `stock_level_order`, `stock_level_desired`, `stock_level_maximum`, `picking_stock_replenish_trigger`, `picking_stock_replenish_to` and `stock_location`. Product identifiers are required. No settings are written back and absence does not emit deletions.
+
+Keep this stream out of `firestore_extension.tap_streams`: it is a separate full-table scan, not a receiver-backed product delta. The existing `products`, `receiver_products` and `warehouse_products` checkpoints are left alone. There is one warehouse-settings request per product, plus product-list pagination. Schedule the separate job weekly outside the tap; no scheduler or ETL mapping is changed here.
+
+See Picqer's [active/inactive product filters](https://picqer.com/en/api/products#filters) and [warehouse settings endpoint](https://picqer.com/en/api/products#warehouse).
+
 ## Firestore receiver extension
 
 If `firestore_extension` is configured, this tap imports `FirestoreExtension` from `tap-firestore`.
+
+Both packages must use the same Hotglue Singer SDK. The lockfile uses the Hotglue-compatible Firestore revision; older `singer-sdk` revisions lack required runtime hooks and misread SDK bookkeeping as receiver checkpoints.
 
 The integration works as follows:
 

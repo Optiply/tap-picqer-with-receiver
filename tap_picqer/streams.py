@@ -9,9 +9,10 @@ from email.utils import parsedate_to_datetime
 from random import uniform
 from threading import Event, Lock
 from time import monotonic, time
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from hotglue_singer_sdk import typing as th  # JSON Schema typing helpers
+from hotglue_singer_sdk.helpers._singer import MetadataMapping
 import requests
 
 from tap_picqer.client import picqerStream
@@ -388,6 +389,51 @@ class WareHouseProductsStream(picqerStream):
         th.Property("stock_level_maximum", th.IntegerType),
         th.Property("stock_location", th.StringType)
     ).to_dict()
+
+
+class ProductsWarehouseStream(WareHouseProductsStream):
+    """Refresh warehouse settings independently of the normal products stream."""
+
+    name = "products_warehouse"
+    parent_stream_type = None
+    replication_key = None
+    replication_method = "FULL_TABLE"
+    primary_keys = ["idproduct", "idwarehouse"]
+    schema = th.PropertiesList(
+        th.Property("idproduct", th.IntegerType, required=True),
+        th.Property("idwarehouse", th.IntegerType, required=True),
+        th.Property("stock_level_order", th.IntegerType),
+        th.Property("stock_level_desired", th.IntegerType),
+        th.Property("stock_level_maximum", th.IntegerType),
+        th.Property("picking_stock_replenish_trigger", th.IntegerType),
+        th.Property("picking_stock_replenish_to", th.IntegerType),
+        th.Property("stock_location", th.StringType),
+    ).to_dict()
+
+    @property
+    def metadata(self) -> MetadataMapping:
+        """Default to opt-in while honoring explicit catalogue selection."""
+        metadata = super().metadata
+        if self._tap_input_catalog is None:
+            metadata.root.selected = False
+        return metadata
+
+    def get_records(self, context: Optional[dict]) -> Iterable[dict]:
+        """Page active and inactive products, then read each product's settings."""
+        # Keep catalogue requests isolated from the normal products checkpoint.
+        products = ProductsStream(tap=self._tap, name=self.name)
+        for path in ("/products", "/products?inactive=true"):
+            products.path = path
+            for product in products.request_records(None):
+                for row in super().get_records({"idproduct": product["idproduct"]}):
+                    if (
+                        row.get("idproduct") != product["idproduct"]
+                        or row.get("idwarehouse") is None
+                    ):
+                        raise ValueError(
+                            "Invalid product/warehouse identity in settings response"
+                        )
+                    yield row
 
 
 class StockProductsStream(picqerStream):
