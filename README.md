@@ -84,6 +84,10 @@ The tap currently discovers these Picqer API streams:
 
 `products` and `products_inactive` expose `suppliers` as a nullable JSON string: a populated list or `[]` is serialized, while a missing or null value is emitted as null. Inherited receiver product schemas use the same string field type.
 
+Both product schemas expose nullable `purchase_price` and integer `length_mm`, `width_mm`, and `height_mm` dimensions in millimeters, including inherited receiver schemas. The deprecated centimeter fields remain available for existing consumers.
+
+The `suppliers` JSON string preserves each supplier entry's `purchase_price` and `is_default`, including zero prices and nulls; it is not converted into a new nested Singer schema. See [Picqer's product attributes and dimensions](https://picqer.com/en/api/products).
+
 Pagination uses Picqer's offset style: the tap requests offsets in steps of 100 while responses contain records.
 
 When a stream has a replication key, the tap sends Picqer date filters:
