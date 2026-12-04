@@ -47,6 +47,7 @@ class ProductsStream(picqerStream):
         th.Property("name", th.StringType),
         th.Property("price", th.NumberType),
         th.Property("fixedstockprice", th.NumberType),
+        th.Property("purchase_price", th.NumberType),
         th.Property("idsupplier", th.IntegerType),
         th.Property("suppliers", th.StringType),
         th.Property("productcode", th.StringType),
@@ -72,6 +73,9 @@ class ProductsStream(picqerStream):
         th.Property("length", th.IntegerType),
         th.Property("width", th.IntegerType),
         th.Property("height", th.IntegerType),
+        th.Property("length_mm", th.IntegerType),
+        th.Property("width_mm", th.IntegerType),
+        th.Property("height_mm", th.IntegerType),
         th.Property("minimum_purchase_quantity", th.IntegerType),
         th.Property("purchase_in_quantities_of", th.IntegerType),
         th.Property("hs_code", th.StringType),
@@ -97,10 +101,10 @@ class ProductsStream(picqerStream):
         th.Property("updated", th.DateTimeType),
         th.Property("assembled", th.BooleanType),
         th.Property("show_on_portal", th.BooleanType),
-        th.Property("tags", th.CustomType({"type": ["array", "object", "null"]})),
+        th.Property("tags", th.CustomType({"type": ["array", "object"]})),
         th.Property("images", th.ArrayType(th.StringType)),
         th.Property(
-            "productfields", th.CustomType({"type": ["array", "object", "null"]})
+            "productfields", th.CustomType({"type": ["array", "object"]})
         ),
         th.Property("entity_type", th.StringType),
         th.Property("received_at", th.DateTimeType),
@@ -233,6 +237,7 @@ class ProductsInativeStream(picqerStream):
         th.Property("name", th.StringType),
         th.Property("price", th.NumberType),
         th.Property("fixedstockprice", th.NumberType),
+        th.Property("purchase_price", th.NumberType),
         th.Property("idsupplier", th.IntegerType),
         th.Property("suppliers", th.StringType),
         th.Property("productcode", th.StringType),
@@ -258,6 +263,9 @@ class ProductsInativeStream(picqerStream):
         th.Property("length", th.IntegerType),
         th.Property("width", th.IntegerType),
         th.Property("height", th.IntegerType),
+        th.Property("length_mm", th.IntegerType),
+        th.Property("width_mm", th.IntegerType),
+        th.Property("height_mm", th.IntegerType),
         th.Property("minimum_purchase_quantity", th.IntegerType),
         th.Property("purchase_in_quantities_of", th.IntegerType),
         th.Property("hs_code", th.StringType),
@@ -283,10 +291,10 @@ class ProductsInativeStream(picqerStream):
         th.Property("updated", th.DateTimeType),
         th.Property("assembled", th.BooleanType),
         th.Property("show_on_portal", th.BooleanType),
-        th.Property("tags", th.CustomType({"type": ["array", "object", "null"]})),
+        th.Property("tags", th.CustomType({"type": ["array", "object"]})),
         th.Property("images", th.ArrayType(th.StringType)),
         th.Property(
-            "productfields", th.CustomType({"type": ["array", "object", "null"]})
+            "productfields", th.CustomType({"type": ["array", "object"]})
         ),
     ).to_dict()
 
