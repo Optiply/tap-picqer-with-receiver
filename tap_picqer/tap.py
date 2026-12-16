@@ -1,5 +1,7 @@
 """picqer tap class."""
 
+import singer
+
 from hotglue_singer_sdk import Stream, Tap
 from hotglue_singer_sdk import typing as th  # JSON schema typing helpers
 from hotglue_singer_sdk.helpers.capabilities import AlertingLevel
@@ -188,7 +190,14 @@ class Tappicqer(Tap):
             full_sync_streams = extension.apply_runtime_selection(self.streams)
         super().sync_all()
         if extension and full_sync_streams:
-            extension.write_post_full_sync_bookmarks(full_sync_streams)
+            # The extension's receiver-only STATE would discard independent bookmarks.
+            bookmarks = self.state.setdefault("bookmarks", {})
+            for stream_name in full_sync_streams:
+                bookmarks[extension.get_prefixed_state_name(stream_name)] = {
+                    "replication_key": "received_at",
+                    "replication_key_value": "",
+                }
+            singer.write_state({"bookmarks": bookmarks})
 
 
 if __name__ == "__main__":

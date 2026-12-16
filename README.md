@@ -64,7 +64,7 @@ The tap currently discovers these Picqer API streams:
 | Stream | Endpoint | Notes |
 | --- | --- | --- |
 | `products` | `/products` | Product catalog; includes stock array in the schema. |
-| `products_inactive` | `/products?inactive=true` | Inactive products; incremental on `updated`. |
+| `products_inactive` | `/products?inactive=true` | One-off inactive-product backfill; full-table scan until its completion flag is saved. |
 | `stock_history` | `/stockhistory` | Incremental on `changed_at`. |
 | `warehouse_products` | `/products/{idproduct}/warehouses` | Child stream of products. |
 | `products_warehouse` | `/products`, then `/products/{idproduct}/warehouses` | Independent, opt-in full-table warehouse settings scan, including inactive products. |
@@ -96,6 +96,16 @@ When a stream has a replication key, the tap sends Picqer date filters:
 - `updated_after` for replication key `updated`
 - `sincedate` for `created`, `created_at`, and `changed_at`
 
+### One-off inactive-product backfill
+
+Select `products_inactive` to backfill disabled products. It reuses the `products` schema, field normalization and bounded `mt_workers` page prefetching, without an `updated` replication key, date filtering or a receiver. Existing child streams remain attached to `products`.
+
+After every page has been consumed and its records emitted, the stream saves `bookmarks.products_inactive.initial_sync_complete: true`. An empty result also completes the backfill. Later runs make no inactive-product requests while that flag is set. Failed or interrupted scans do not set it and restart from the first page on retry.
+
+Remove only that completion flag (or the `products_inactive` bookmark) to run another backfill. Old `updated` bookmarks do not count as completion and do not filter the backfill. Normal `products` and `receiver_products` checkpoints are left alone.
+
+Keep `products_inactive` out of `firestore_extension.tap_streams`; there is no receiver handoff. This does not continuously discover products created disabled after the backfill completes.
+
 ### Independent warehouse settings scan
 
 Select only `products_warehouse` in a separate job to refresh warehouse settings without forcing or clearing normal product state. The stream is unselected by default and has no parent stream. Every selected run pages both active and inactive products, then reads each product's warehouse settings through the existing Picqer HTTP client. It emits only warehouse rows, keyed by `(idproduct, idwarehouse)`, preserving zero and null settings.
@@ -120,7 +130,7 @@ The integration works as follows:
 2. If `firestore_extension` is absent or has `enabled: false`, only the normal Picqer streams are returned.
 3. If enabled, the tap appends Firestore receiver streams for configured `tap_streams` and `receiver_only` streams.
 4. At sync time, `apply_runtime_selection()` decides per stream whether to run the Picqer API stream or the Firestore receiver stream.
-5. After a full Picqer API sync, `write_post_full_sync_bookmarks()` writes receiver bookmarks so later runs can switch to Firestore incremental sync.
+5. After a successful full Picqer API sync, the tap writes receiver bookmarks together with all other stream bookmarks. Later runs can switch to Firestore incremental sync without losing independent backfill checkpoints.
 
 ### Firestore config shape
 

@@ -4,7 +4,7 @@ import json
 from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from random import uniform
 from threading import BoundedSemaphore, Event, Lock
@@ -243,123 +243,26 @@ class ProductsStream(picqerStream):
         return _stringify_fields(row, ["analysis_pick_amount_per_day"])
 
 
-class ProductsInativeStream(picqerStream):
-    """Define custom stream."""
+class ProductsInativeStream(ProductsStream):
+    """Backfill inactive products once, without relying on updated timestamps."""
+
     name = "products_inactive"
     path = "/products?inactive=true"
-    pagination = True
-    primary_keys = ["idproduct"]
-    replication_key = "updated"
+    replication_key = None
+    replication_method = "FULL_TABLE"
 
-    schema = th.PropertiesList(
-        th.Property("idproduct", th.IntegerType),
-        th.Property("idvatgroup", th.IntegerType),
-        th.Property("name", th.StringType),
-        th.Property("price", th.NumberType),
-        th.Property("fixedstockprice", th.NumberType),
-        th.Property("purchase_price", th.NumberType),
-        th.Property("idsupplier", th.IntegerType),
-        th.Property("suppliers", th.StringType),
-        th.Property("productcode", th.StringType),
-        th.Property("productcode_supplier", th.StringType),
-        th.Property("deliverytime", th.IntegerType),
-        th.Property("description", th.StringType),
-        th.Property("barcode", th.StringType),
-        th.Property("type", th.StringType),
-        th.Property("stock", th.ArrayType(
-            th.ObjectType(
-                th.Property("idwarehouse", th.IntegerType),
-                th.Property("idproduct", th.IntegerType),
-                th.Property("stock", th.IntegerType),
-                th.Property("reserved", th.IntegerType),
-                th.Property("reservedbackorders", th.IntegerType),
-                th.Property("reservedpicklists", th.IntegerType),
-                th.Property("reservedallocations", th.IntegerType),
-                th.Property("freestock", th.IntegerType)
-            )
-        )),
-        th.Property("unlimitedstock", th.BooleanType),
-        th.Property("weight", th.IntegerType),
-        th.Property("length", th.IntegerType),
-        th.Property("width", th.IntegerType),
-        th.Property("height", th.IntegerType),
-        th.Property("length_mm", th.IntegerType),
-        th.Property("width_mm", th.IntegerType),
-        th.Property("height_mm", th.IntegerType),
-        th.Property("minimum_purchase_quantity", th.IntegerType),
-        th.Property("purchase_in_quantities_of", th.IntegerType),
-        th.Property("hs_code", th.StringType),
-        th.Property("country_of_origin", th.StringType),
-        th.Property("mid_code", th.StringType),
-        th.Property("active", th.BooleanType),
-        th.Property("track_lot_numbers", th.BooleanType),
-        th.Property("track_expiration_dates", th.BooleanType),
-        th.Property("idfulfilment_customer", th.IntegerType),
-        th.Property("comment_count", th.IntegerType),
-        th.Property("analysis_abc_classification", th.StringType),
-        th.Property("analysis_pick_amount_per_day", th.StringType),
-        th.Property(
-            "pricelists",
-            th.ArrayType(
-                th.ObjectType(
-                    th.Property("idpricelist", th.IntegerType),
-                    th.Property("price", th.NumberType),
-                )
-            ),
-        ),
-        th.Property("created", th.DateTimeType),
-        th.Property("updated", th.DateTimeType),
-        th.Property("assembled", th.BooleanType),
-        th.Property("show_on_portal", th.BooleanType),
-        th.Property("tags", th.CustomType({"type": ["array", "object"]})),
-        th.Property("images", th.ArrayType(th.StringType)),
-        th.Property(
-            "productfields", th.CustomType({"type": ["array", "object"]})
-        ),
-    ).to_dict()
+    def apply_catalog(self, catalog) -> None:
+        """Do not restore the obsolete updated key from a saved catalog."""
+        super().apply_catalog(catalog)
+        self.replication_key = None
+        self.forced_replication_method = "FULL_TABLE"
 
-    def get_child_context(self, record: dict, context: Optional[dict]) -> dict:
-        """Return a context dictionary for child streams."""
-        return {"idproduct": record["idproduct"]}
-
-    def post_process(self, row: dict, context: Optional[dict]) -> Optional[dict]:
-        """Filter records client-side for incremental behavior."""
-        row["suppliers"] = _stringify_field_value(row.get("suppliers"))
-        row = _stringify_fields(row, ["analysis_pick_amount_per_day"])
-        start_ts = self.get_starting_timestamp(context)
-        if not start_ts:
-            return row
-
-        updated_ts = self._parse_timestamp(row.get(self.replication_key))
-        if not updated_ts:
-            return row
-
-        if self._normalize_timestamp(updated_ts) <= self._normalize_timestamp(start_ts):
-            return None
-        return row
-
-    @staticmethod
-    def _parse_timestamp(value: Optional[str]) -> Optional[datetime]:
-        """Parse timestamp values returned by Picqer."""
-        if not value:
-            return None
-        if isinstance(value, datetime):
-            return value
-        text_value = str(value)
-        try:
-            return datetime.fromisoformat(text_value)
-        except ValueError:
-            try:
-                return datetime.strptime(text_value, "%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                return None
-
-    @staticmethod
-    def _normalize_timestamp(value: datetime) -> datetime:
-        """Normalize to naive UTC for safe datetime comparison."""
-        if value.tzinfo is None:
-            return value
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    def get_records(self, context: Optional[dict]) -> Iterable[dict]:
+        """Only checkpoint completion after the entire scan has been consumed."""
+        if self.stream_state.get("initial_sync_complete"):
+            return
+        yield from super().get_records(context)
+        self.stream_state["initial_sync_complete"] = True
 
 
 class StockHistoryStream(picqerStream):

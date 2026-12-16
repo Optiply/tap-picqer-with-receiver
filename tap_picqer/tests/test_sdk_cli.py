@@ -43,10 +43,10 @@ def offline_cli(tmp_path):
 
         import requests
         import tap_picqer.tap as tap_module
-        from tap_picqer.streams import ProductsStream, SuppliersStream
+        from tap_picqer.streams import ProductsInativeStream, ProductsStream, SuppliersStream
 
         status = int(sys.argv.pop(1))
-        tap_module.STREAM_TYPES = [ProductsStream, SuppliersStream]
+        tap_module.STREAM_TYPES = [ProductsStream, ProductsInativeStream, SuppliersStream]
         query = Mock()
         query.where.return_value = query
         query.order_by.return_value = query
@@ -62,7 +62,7 @@ def offline_cli(tmp_path):
             parsed = urlparse(request.url)
             assert parsed.hostname == "example.picqer.com"
             assert parsed.path in ("/api/v1/products", "/api/v1/suppliers")
-            print("SYNTHETIC_REQUEST " + parsed.path, file=sys.stderr)
+            print("SYNTHETIC_REQUEST " + request.path_url, file=sys.stderr)
             response = requests.Response()
             response.status_code = status if parsed.path.endswith("/suppliers") else 200
             response._content = b"[]"
@@ -160,6 +160,43 @@ def test_failed_full_sync_does_not_enable_receiver_handoff(offline_cli):
     )
     assert len(exceptions) == 1
     assert "403" in exceptions[0]["exception_message"]
+
+
+@pytest.mark.parametrize(
+    "initial_state",
+    [
+        {},
+        {
+            "bookmarks": {
+                "receiver_products": {
+                    "replication_key": "received_at",
+                    "replication_key_value": "2026-01-01T00:00:00Z",
+                }
+            },
+            "force_full_sync": ["products"],
+        },
+    ],
+)
+def test_inactive_backfill_checkpoints_without_a_receiver(offline_cli, initial_state):
+    """Persist an empty backfill across CLI runs alongside product receivers."""
+    cold, states, exceptions = offline_cli(200, initial_state)
+    assert cold.returncode == 0, cold.stderr
+    assert exceptions == []
+    assert "SYNTHETIC_REQUEST /api/v1/products?inactive=true" in cold.stderr
+    state = states[-1]
+    assert state["bookmarks"]["products_inactive"]["initial_sync_complete"] is True
+    assert "receiver_products_inactive" not in state["bookmarks"]
+    assert state["bookmarks"]["receiver_products"] == {
+        "replication_key": "received_at",
+        "replication_key_value": "",
+    }
+    assert "force_full_sync" not in state
+
+    warm, states, exceptions = offline_cli(200, state)
+    assert warm.returncode == 0, warm.stderr
+    assert exceptions == []
+    assert "SYNTHETIC_REQUEST /api/v1/products" not in warm.stderr
+    assert states[-1]["bookmarks"]["products_inactive"]["initial_sync_complete"] is True
 
 
 def test_about_is_credential_free_and_does_not_read_local_config(tmp_path):

@@ -34,19 +34,19 @@ def offset(request):
     return int(parse_qs(urlparse(request.url).query).get("offset", ["0"])[0])
 
 
-def products_tap(workers):
+def products_tap(workers, stream_name="products"):
     tap = Tappicqer(config={"api_key": "synthetic-token", "org": "example", "mt_workers": workers})
     for stream in tap.streams.values():
-        stream.mask[()] = stream.name == "products"
+        stream.mask[()] = stream.name == stream_name
     return tap
 
 
-def product_ids(capsys):
+def product_ids(capsys, stream_name="products"):
     messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     return [
         message["record"]["idproduct"]
         for message in messages
-        if message["type"] == "RECORD" and message["stream"] == "products"
+        if message["type"] == "RECORD" and message["stream"] == stream_name
     ]
 
 
@@ -56,8 +56,11 @@ def immediate_sdk_backoff(monkeypatch):
     monkeypatch.setattr(streams.ProductsStream, "backoff_handler", lambda self, details: None)
 
 
+@pytest.mark.parametrize("stream_name", ["products", "products_inactive"])
 @pytest.mark.parametrize("workers", [1, 2, 5, 10, 15])
-def test_pages_overlap_but_emit_in_order_with_bounded_prefetch(monkeypatch, capsys, workers):
+def test_pages_overlap_but_emit_in_order_with_bounded_prefetch(
+    monkeypatch, capsys, workers, stream_name
+):
     effective = min(workers, 10)
     initial_wave = threading.Barrier(effective)
     later_completed = threading.Event()
@@ -101,9 +104,9 @@ def test_pages_overlap_but_emit_in_order_with_bounded_prefetch(monkeypatch, caps
 
     monkeypatch.setattr(requests.Session, "send", send)
     monkeypatch.setattr(singer, "write_message", write)
-    products_tap(workers).sync_all()
+    products_tap(workers, stream_name).sync_all()
 
-    assert product_ids(capsys) == list(range(150))
+    assert product_ids(capsys, stream_name) == list(range(150))
     assert peak == effective
     assert max(requested) <= 200 + (effective - 1) * 100
     if effective > 1:
